@@ -39,8 +39,23 @@ class AuthAdminClient:
         response.raise_for_status()
         return response.json()
 
-    async def revoke_domain(self, name: str) -> dict[str, Any]:
-        response = await self._client.post(f"/admin/domains/{name}/revoke")
+    async def revoke_domain(
+        self,
+        name: str,
+        revocation_id: str | None = None,
+        target_listing_gen: int | None = None,
+        notify: bool = True,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {}
+        if revocation_id is not None:
+            params["revocation_id"] = revocation_id
+        if target_listing_gen is not None:
+            params["target_listing_gen"] = target_listing_gen
+        if not notify:
+            params["notify"] = "false"
+        response = await self._client.post(
+            f"/admin/domains/{name}/revoke", params=params or None
+        )
         response.raise_for_status()
         return response.json()
 

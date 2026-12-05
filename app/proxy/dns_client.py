@@ -35,6 +35,9 @@ class PendingQuery:
     epoch: int
     future: asyncio.Future
     sent_at: float
+    #: Listing generation of the domain at send time; stored on the cache entry
+    #: written from this reply so a revocation can leave newer listings alone.
+    listing_gen: int = 0
     #: Set by the resolver when the calling HTTP request hit its own timeout.
     timed_out: bool = False
 
@@ -95,7 +98,7 @@ class DnsUdpClient:
     def pending_count(self) -> int:
         return len(self._pendings)
 
-    def submit(self, domain: str, epoch: int) -> PendingQuery:
+    def submit(self, domain: str, epoch: int, listing_gen: int = 0) -> PendingQuery:
         """Build and send an A query; register the pending transaction."""
         if self._transport is None:
             raise RuntimeError("DnsUdpClient is not started")
@@ -108,6 +111,7 @@ class DnsUdpClient:
             epoch=epoch,
             future=future,
             sent_at=time.monotonic(),
+            listing_gen=listing_gen,
         )
         self._pendings[txid] = pending
 
@@ -115,7 +119,10 @@ class DnsUdpClient:
         request.add_question(DNSQuestion(domain, QTYPE.A, CLASS.IN))
         packet = request.pack()
         self._transport.sendto(packet, (self.server_host, self.server_port))
-        logger.debug("sent A query %s txid=%#06x epoch=%s", domain, txid, epoch)
+        logger.debug(
+            "sent A query %s txid=%#06x epoch=%s listing_gen=%s",
+            domain, txid, epoch, listing_gen,
+        )
         return pending
 
     def _next_txid(self) -> int:

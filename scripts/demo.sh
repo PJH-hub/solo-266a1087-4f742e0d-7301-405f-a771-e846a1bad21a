@@ -92,7 +92,36 @@ sys.exit(0 if d.get("stats",{}).get("late_cache_refreshes",0) >= 1 else 1)' \
     -d '{"domain":"revoke.inflight.campus.local","seconds":0}' | pp
   c "$base/v1/a/revoke.inflight.campus.local?timeout=2" | pp
 
-  step "6. 缓存与计数总览"
+  step "6. 撤名/重上架交错竞态（同一次撤名只生效一次；迟到确认不清新地址）"
+  local d="race.demo.campus.local"
+  warn "6a 上架并查询（旧地址 10.80.0.1）"
+  c -X PUT "$base/admin/auth/domains/$d" -H 'Content-Type: application/json' \
+    -d '{"addresses":["10.80.0.1"],"ttl":60,"delay":0}' >/dev/null
+  c -X DELETE "$base/admin/cache/$d" >/dev/null
+  c "$base/v1/a/$d?timeout=2" > "$TMPDIR_RUN/relist_q1.json"
+  pp < "$TMPDIR_RUN/relist_q1.json"
+  warn "6b 协同撤名 -> 期望 epoch=1, applied_here=false, cache_evicted=false（webhook 已恰清一次）"
+  c -X POST "$base/admin/revoke/$d" > "$TMPDIR_RUN/relist_rev.json"
+  pp < "$TMPDIR_RUN/relist_rev.json"
+  local rid tgen
+  rid="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["revocation_id"])' "$TMPDIR_RUN/relist_rev.json")"
+  tgen="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["target_listing_gen"])' "$TMPDIR_RUN/relist_rev.json")"
+  warn "6c 换地址重新上架（10.80.0.2/10.80.0.3）并查询缓存"
+  c -X PUT "$base/admin/auth/domains/$d" -H 'Content-Type: application/json' \
+    -d '{"addresses":["10.80.0.2","10.80.0.3"],"ttl":60,"delay":0}' | pp
+  c "$base/v1/a/$d?timeout=2" | pp
+  warn "6d 重放原撤名的迟到确认 -> 期望 applied=false，新地址仍在缓存"
+  c -X POST "$base/internal/revoked/$d?revocation_id=$rid&target_listing_gen=$tgen" | pp
+  c "$base/admin/cache" > "$TMPDIR_RUN/relist_cache.json"
+  python3 -c 'import json,sys
+d=json.load(open(sys.argv[1]))
+e=next((x for x in d["entries"] if x["domain"]==sys.argv[2]), None)
+print("cache entry after late ack:", e)' "$TMPDIR_RUN/relist_cache.json" "$d"
+  warn "6e 再次撤名 -> 期望 epoch 递增，查询 NXDOMAIN"
+  c -X POST "$base/admin/revoke/$d" | pp
+  c "$base/v1/a/$d?timeout=2" | pp
+
+  step "7. 缓存与计数总览"
   c "$base/admin/cache" | pp
   c "$base/admin/auth/state" | pp
 

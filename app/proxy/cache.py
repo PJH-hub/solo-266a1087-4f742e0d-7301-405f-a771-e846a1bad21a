@@ -21,6 +21,16 @@ class CacheEntry:
     ttl: int
     fetched_at: float
     expires_at: float
+    #: Listing generation of the query that produced this entry.  A revocation
+    #: only evicts entries at or below the generation it revoked, so an address
+    #: fetched after a re-listing (higher generation) survives.
+    listing_gen: int = 0
+    #: (listing_gen, epoch) observed at fetch time.  A revocation can only evict
+    #: an entry whose ``since_minor`` is strictly below the revocation's own
+    #: (target_listing_gen, epoch) token, which makes eviction safe even when a
+    #: delayed confirmation arrives after an in-place re-list at the same
+    #: generation.
+    since_minor: tuple[int, int] = (0, 0)
 
     def age(self, now: float | None = None) -> float:
         return (now if now is not None else time.monotonic()) - self.fetched_at
@@ -44,6 +54,8 @@ class DnsCache:
         addresses: list[str] | tuple[str, ...],
         ttl: int,
         now: float | None = None,
+        listing_gen: int = 0,
+        since_minor: tuple[int, int] | None = None,
     ) -> CacheEntry:
         current = now if now is not None else time.monotonic()
         ttl_value = max(0, int(ttl))
@@ -53,6 +65,8 @@ class DnsCache:
             ttl=ttl_value,
             fetched_at=current,
             expires_at=current + ttl_value,
+            listing_gen=listing_gen,
+            since_minor=since_minor if since_minor is not None else (listing_gen, 0),
         )
         self._entries[domain] = entry
         return entry
@@ -83,6 +97,19 @@ class DnsCache:
     def evict(self, domain: str) -> bool:
         return self._entries.pop(domain, None) is not None
 
+    def evict_if_before(self, domain: str, revoked_token: tuple[int, int]) -> bool:
+        """Evict unless the entry was produced *after* ``revoked_token``.
+
+        ``revoked_token`` is the revocation's ``(target_listing_gen, epoch)``.
+        An entry refreshed after that point (strictly greater token) is from a
+        newer listing/epoch and is preserved.
+        """
+        entry = self._entries.get(domain)
+        if entry is None or entry.since_minor > revoked_token:
+            return False
+        del self._entries[domain]
+        return True
+
     def clear(self) -> None:
         self._entries.clear()
 
@@ -97,6 +124,8 @@ class DnsCache:
                     "domain": domain,
                     "addresses": list(entry.addresses),
                     "ttl": entry.ttl,
+                    "listing_gen": entry.listing_gen,
+                    "since_minor": list(entry.since_minor),
                     "age_seconds": round(entry.age(current), 3),
                     "ttl_remaining_seconds": round(entry.ttl_remaining(current), 3),
                     "expired": current >= entry.expires_at,

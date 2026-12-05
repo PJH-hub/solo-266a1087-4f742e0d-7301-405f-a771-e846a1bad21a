@@ -195,14 +195,22 @@ def create_admin_app(
     app.state.webhook_url = webhook_url or os.environ.get("PROXY_INTERNAL_URL") or None
     app.state.http_client = http_client
 
-    async def _notify_proxy_revoked(name: str) -> dict[str, Any]:
+    async def _notify_proxy_revoked(
+        name: str, revocation_id: str | None, target_listing_gen: int | None
+    ) -> dict[str, Any]:
         url = app.state.webhook_url
         client = app.state.http_client
         if not url or client is None:
             return {"delivered": False, "reason": "webhook_not_configured"}
         try:
+            params: dict[str, Any] = {}
+            if revocation_id:
+                params["revocation_id"] = revocation_id
+            if target_listing_gen is not None:
+                params["target_listing_gen"] = target_listing_gen
             resp = await client.post(
                 f"{url.rstrip('/')}/internal/revoked/{normalize_name(name)}",
+                params=params or None,
                 timeout=3.0,
             )
             body: Any = None
@@ -243,20 +251,33 @@ def create_admin_app(
         return {"ok": True, "domain": _domain_dict(domain)}
 
     @app.post("/admin/domains/{name}/revoke")
-    async def revoke_domain(name: str) -> dict[str, Any]:
+    async def revoke_domain(
+        name: str,
+        revocation_id: str | None = None,
+        target_listing_gen: int | None = None,
+        notify: bool = True,
+    ) -> dict[str, Any]:
         try:
             key = normalize_name(name)
         except ValueError as exc:
             from fastapi import HTTPException
             raise HTTPException(status_code=422, detail=str(exc))
         domain = state.revoke(key)
-        logger.warning("domain revoked at authoritative: %s", key)
-        webhook = await _notify_proxy_revoked(key)
+        logger.warning("domain revoked at authoritative: %s (id=%s notify=%s)",
+                       key, revocation_id, notify)
+        if notify:
+            webhook = await _notify_proxy_revoked(key, revocation_id, target_listing_gen)
+        else:
+            # Maintenance / lost-receipt simulation: the proxy must reconcile
+            # from the admin response alone.
+            webhook = {"delivered": False, "reason": "notify_suppressed"}
         return {
             "ok": True,
             "domain": domain.name,
             "revoked": True,
             "addresses": [],
+            "revocation_id": revocation_id,
+            "target_listing_gen": target_listing_gen,
             "webhook": webhook,
         }
 

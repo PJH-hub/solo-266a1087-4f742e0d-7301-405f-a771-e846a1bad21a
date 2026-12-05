@@ -104,6 +104,7 @@
         <button class="secondary" onclick="scenarioNormal()">✅ 正常查址 + 缓存命中</button>
         <button class="secondary" onclick="scenarioStale()">⏳ 超时回退 + 晚到刷新</button>
         <button class="danger" onclick="scenarioRevokeInFlight()">🚫 撤名时回包仍在途</button>
+        <button class="danger" onclick="scenarioRevokeRelist()">♻️ 撤名/重上架交错竞态</button>
         <button class="ghost" onclick="clearLog()">清空日志</button>
       </div>
       <div class="hint">“撤名时回包仍在途”会：对 <code>revoke.inflight.campus.local</code> 发起 0.8s 超时查询（权威端延迟 2.2s 才回旧地址）→ 0.4s 时确认撤名 → 等待旧回包到达，验证它被纪元围栏丢弃、不入缓存；随后新查询得到 NXDOMAIN。</div>
@@ -217,12 +218,16 @@ async function checkHealth() {
 async function loadCache() {
   try {
     const c = await api('/admin/cache');
-    const rows = c.entries.map(e => `<tr>
+    const gen = (d) => { const e = c.epochs[d]; return typeof e === 'object' && e !== null ? e : { epoch: e ?? 0, listing_gen: 0 }; };
+    const rows = c.entries.map(e => {
+      const g = gen(e.domain);
+      return `<tr>
       <td class="mono">${e.domain}</td><td class="mono">${e.addresses.join(', ')}</td>
       <td>${e.ttl}</td><td>${e.age_seconds}</td><td>${e.ttl_remaining_seconds}</td>
       <td>${e.expired ? `<span style="color:var(--warn)">已过期 ${e.stale_age_seconds}s</span>` : '新鲜'}</td>
-      <td class="mono">${c.epochs[e.domain] ?? 0}</td></tr>`).join('');
-    $('cacheTable').innerHTML = `<table><thead><tr><th>域名</th><th>地址</th><th>TTL</th><th>年龄s</th><th>剩余TTL</th><th>状态</th><th>撤名纪元</th></tr></thead>
+      <td class="mono">${g.epoch} / ${g.listing_gen}</td></tr>`;
+    }).join('');
+    $('cacheTable').innerHTML = `<table><thead><tr><th>域名</th><th>地址</th><th>TTL</th><th>年龄s</th><th>剩余TTL</th><th>状态</th><th>纪元 / listing 代</th></tr></thead>
       <tbody>${rows || '<tr><td colspan=7 class="hint">缓存为空</td></tr>'}</tbody></table>`;
     const s = c.stats || {};
     const items = [
@@ -371,9 +376,50 @@ async function scenarioRevokeInFlight() {
   loadCache(); loadAuth();
 }
 
+async function scenarioRevokeRelist() {
+  const d = 'race.demo.campus.local';
+  log(`【撤名/重上架竞态】使用域名 ${d}`, 'info');
+  const put = (ips) => api(`/admin/auth/domains/${d}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ addresses: ips, ttl: 60, delay: 0 }) });
+  await put(['10.80.0.1']);
+  await api(`/admin/cache/${d}`, { method: 'DELETE' }).catch(() => {});
+  let r = await api(`/v1/a/${d}?timeout=2`);
+  log(`① 首次上架并查询：${r.source} [${r.answers.join(', ')}]`, 'ok');
+
+  log('② 协同撤名（webhook 已送达）：同一次撤名只应生效一次…', 'info');
+  const rev = await api(`/admin/revoke/${d}`, { method: 'POST' });
+  log(`   epoch=${rev.epoch} applied_here=${rev.applied_here} cache_evicted=${rev.cache_evicted} webhook=${rev.webhook_delivered}` +
+      `（applied_here=false 表示 webhook 已建立围栏，管理应答不再二次清缓存）`,
+      rev.applied_here === false && rev.cache_evicted === false ? 'ok' : 'bad');
+
+  log('③ 打印机换地址重新上架，并查询缓存新地址…', 'info');
+  await put(['10.80.0.2', '10.80.0.3']);
+  r = await api(`/v1/a/${d}?timeout=2`);
+  const c1 = await api('/admin/cache');
+  const e1 = c1.entries.find(x => x.domain === d);
+  log(`   新地址 [${r.answers.join(', ')}] 已缓存，listing_gen=${e1?.listing_gen} TTL剩余=${e1?.ttl_remaining_seconds}s`,
+      r.answers.includes('10.80.0.2') && e1 ? 'ok' : 'bad');
+
+  log('④ 原撤名的“迟到确认”再次到达代理（重放同一 revocation_id）…', 'info');
+  const replay = await api(`/internal/revoked/${d}?revocation_id=${rev.revocation_id}&target_listing_gen=${rev.target_listing_gen}`, { method: 'POST' });
+  log(`   applied=${replay.applied} cache_evicted=${replay.cache_evicted} epoch=${replay.epoch}（applied=false → 判为重复，不再清缓存）`,
+      replay.applied === false ? 'ok' : 'bad');
+  const c2 = await api('/admin/cache');
+  const e2 = c2.entries.find(x => x.domain === d);
+  log(`   重上架新地址仍在缓存中：${e2 ? e2.addresses.join(', ') : '不存在（错误！）'} TTL剩余=${e2?.ttl_remaining_seconds}s`,
+      e2 && e2.addresses.includes('10.80.0.2') ? 'ok' : 'bad');
+
+  log('⑤ 再次撤名（新的 revocation_id）：照常生效…', 'info');
+  const rev2 = await api(`/admin/revoke/${d}`, { method: 'POST' });
+  log(`   新 epoch=${rev2.epoch}（应比上次大）revocation_id 变化=${rev2.revocation_id !== rev.revocation_id}`,
+      rev2.epoch > rev.epoch ? 'ok' : 'bad');
+  r = await api(`/v1/a/${d}?timeout=2`);
+  log(`   再次撤名后查询：${r.result} 地址=[${r.answers.join(', ') || '空'}]`, r.result === 'nxdomain' && r.answers.length === 0 ? 'ok' : 'bad');
+  loadCache(); loadAuth();
+}
+
 // init
-checkHealth(); loadCache(); loadAuth();
-setInterval(checkHealth, 8000);
+checkHealth(); loadCache(); loadAuth();setInterval(checkHealth, 8000);
 setInterval(() => { if (!$('log').dataset.running) { loadCache(); loadAuth(); } }, 5000);
 </script>
 </body>

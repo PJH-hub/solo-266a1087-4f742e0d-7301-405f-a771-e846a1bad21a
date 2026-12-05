@@ -527,6 +527,179 @@ async def main() -> int:
                 f"fenced_while_waiting={payload.get('stats', {}).get('fenced_while_waiting')}",
             )
 
+            # ------------------------ 11. revoke <-> re-list interleaving (race)
+            print("\n[11] revoke/re-list interleaving: idempotent delivery, "
+                  "late ack cannot evict a fresh re-listed address")
+            d_race = "race.relist.campus.local"
+            d_other = "race.other.campus.local"
+            await client.put(f"/admin/auth/domains/{d_race}",
+                             json={"addresses": ["10.70.0.41"], "ttl": 60, "delay": 0})
+            await client.put(f"/admin/auth/domains/{d_other}",
+                             json={"addresses": ["10.71.0.42"], "ttl": 60, "delay": 0})
+            # Warm both caches so revocation has something to purge.
+            r = await client.get(f"/v1/a/{d_race}", params={"timeout": 2})
+            j = r.json()
+            rec.check("竞态域首次查询为权威应答并缓存",
+                      j.get("source") == "authoritative" and j.get("answers") == ["10.70.0.41"],
+                      f"source={j.get('source')}")
+            r = await client.get(f"/v1/a/{d_other}", params={"timeout": 2})
+            rec.check("对照域查询成功（用于验证其他域名不受影响）",
+                      r.json().get("answers") == ["10.71.0.42"], r.json().get("source"))
+
+            # 11a. coordinated revoke: webhook delivered, admin ack returns.
+            #      The same revocation must take effect exactly once.
+            rev = await client.post(f"/admin/revoke/{d_race}")
+            jr = rev.json()
+            rec.check(
+                "11a 协同撤名只生效一次: webhook 已建立围栏, 管理应答不再二次清缓存",
+                rev.status_code == 200 and jr.get("webhook_delivered") is True
+                and jr.get("applied_here") is False
+                and jr.get("cache_evicted") is False and jr.get("epoch") == 1,
+                json.dumps({k: jr.get(k) for k in (
+                    "epoch", "applied_here", "cache_evicted",
+                    "webhook_delivered", "revocation_id", "target_listing_gen")},
+                    ensure_ascii=False),
+            )
+            payload = await cache_json()
+            rec.check("11a 撤名后竞态域缓存被清（由 webhook 恰清一次）",
+                      cache_entry(payload, d_race) is None)
+            rec.check("11a 其他域名的缓存完全不受影响",
+                      cache_entry(payload, d_other) is not None)
+
+            # 11b. printer is re-listed at a new address; proxy queries & caches it.
+            up = await client.put(f"/admin/auth/domains/{d_race}",
+                                  json={"addresses": ["10.70.0.51"], "ttl": 60, "delay": 0})
+            ju = up.json()
+            rec.check("11b 重新上架成功并推进 listing_gen",
+                      up.status_code == 200 and ju.get("listing_gen", 0) >= 1,
+                      f"listing_gen={ju.get('listing_gen')}")
+            r = await client.get(f"/v1/a/{d_race}", params={"timeout": 2})
+            jq = r.json()
+            rec.check("11b 重新上架后查询到新地址并缓存",
+                      jq.get("result") == "ok" and jq.get("answers") == ["10.70.0.51"],
+                      json.dumps({k: jq.get(k) for k in ("result", "source", "answers")},
+                                 ensure_ascii=False))
+            payload = await cache_json()
+            entry = cache_entry(payload, d_race)
+            rec.check("11b 新地址在 TTL 内已进入缓存",
+                      entry is not None and entry["addresses"] == ["10.70.0.51"],
+                      json.dumps(entry, ensure_ascii=False) if entry else "absent")
+
+            # 11c. a *delayed confirmation of the original revocation* arrives late
+            #      (simulated by replaying the same revocation_id to the webhook).
+            replay = await client.post(
+                f"/internal/revoked/{d_race}",
+                params={"revocation_id": jr.get("revocation_id"),
+                        "target_listing_gen": jr.get("target_listing_gen")},
+            )
+            jrep = replay.json()
+            rec.check("11c 迟到的原撤名确认被判为重复投递",
+                      replay.status_code == 200 and jrep.get("applied") is False
+                      and jrep.get("cache_evicted") is False and jrep.get("epoch") == 1,
+                      json.dumps(jrep, ensure_ascii=False))
+            payload = await cache_json()
+            entry = cache_entry(payload, d_race)
+            rec.check("11c 仍在新 TTL 内的重上架新地址未被迟到确认清掉",
+                      entry is not None and entry["addresses"] == ["10.70.0.51"],
+                      json.dumps(entry, ensure_ascii=False) if entry else "absent")
+            r = await client.get(f"/v1/a/{d_race}", params={"timeout": 2})
+            rec.check("11c 迟到确认后新地址仍可缓存命中",
+                      r.json().get("source") == "cache"
+                      and r.json().get("answers") == ["10.70.0.51"],
+                      r.json().get("source"))
+
+            # 11d. a query sent after re-listing must not write the old address
+            #      back, even if a late ack for the old revocation lands mid-flight.
+            r = await client.get(f"/v1/a/{d_race}", params={"timeout": 2, "refresh": "true"})
+            rec.check("11d 仍能正常解析重上架地址（refresh 查询）",
+                      r.json().get("answers") == ["10.70.0.51"], r.json().get("answers"))
+
+            # 11e. revoking again (a genuinely new revocation) still takes effect.
+            rev2 = await client.post(f"/admin/revoke/{d_race}")
+            jr2 = rev2.json()
+            rec.check("11e 再次撤名照常生效（新 revocation_id, epoch 递增）",
+                      rev2.status_code == 200 and jr2.get("epoch") == 2
+                      and jr2.get("revocation_id") != jr.get("revocation_id"),
+                      json.dumps({k: jr2.get(k) for k in (
+                          "epoch", "applied_here", "cache_evicted", "revocation_id")},
+                          ensure_ascii=False))
+            payload = await cache_json()
+            rec.check("11e 再次撤名后缓存被清",
+                      cache_entry(payload, d_race) is None)
+            r = await client.get(f"/v1/a/{d_race}", params={"timeout": 2})
+            rec.check("11e 再次撤名后查询为 NXDOMAIN",
+                      r.json().get("result") == "nxdomain"
+                      and r.json().get("answers") == [],
+                      json.dumps({k: r.json().get(k) for k in ("result", "reason")},
+                                 ensure_ascii=False))
+            rec.check("11e 整个过程其他域名缓存始终存在",
+                      cache_entry(await cache_json(), d_other) is not None)
+
+            # ------------------------ 12. webhook lost; admin ack must still clear
+            print("\n[12] webhook lost: the admin ack alone must clear the "
+                  "original address, and a pre-revocation query must not write it back")
+            d_lost = "race.lost.campus.local"
+            await client.put(f"/admin/auth/domains/{d_lost}",
+                             json={"addresses": ["10.72.0.61"], "ttl": 60, "delay": 0})
+            # Warm the cache (authoritative -> cache).
+            r = await client.get(f"/v1/a/{d_lost}", params={"timeout": 2})
+            rec.check("12 域名首次查询成功并缓存",
+                      r.json().get("answers") == ["10.72.0.61"], r.json().get("source"))
+            payload = await cache_json()
+            rec.check("12 撤名前旧地址在缓存中",
+                      cache_entry(payload, d_lost) is not None)
+
+            # 12a. Revoke but simulate the notification never reaching the proxy.
+            rev = await client.post(f"/admin/revoke/{d_lost}", params={"notify": "false"})
+            jr = rev.json()
+            rec.check(
+                "12a 通知未达: webhook_delivered=false 且管理应答本地补做围栏",
+                rev.status_code == 200 and jr.get("webhook_delivered") is False
+                and jr.get("applied_here") is True and jr.get("cache_evicted") is True
+                and jr.get("epoch") == 1,
+                json.dumps({k: jr.get(k) for k in (
+                    "epoch", "applied_here", "cache_evicted", "webhook_delivered")},
+                    ensure_ascii=False),
+            )
+            payload = await cache_json()
+            rec.check("12a 管理应答确认撤名后原地址被清掉",
+                      cache_entry(payload, d_lost) is None,
+                      f"entry={cache_entry(payload, d_lost)}")
+
+            # 12b. A query issued before revocation must not write the old address
+            #      back, even though the reply arrives after the ack.
+            await client.put(f"/admin/auth/domains/{d_lost}",
+                             json={"addresses": ["10.72.0.61"], "ttl": 60, "delay": 1.0})
+            await client.delete(f"/admin/cache/{d_lost}")
+            q_task = asyncio.create_task(
+                client.get(f"/v1/a/{d_lost}", params={"timeout": 0.2})
+            )
+            await asyncio.sleep(0.3)
+            rev_task = asyncio.create_task(
+                client.post(f"/admin/revoke/{d_lost}", params={"notify": "false"})
+            )
+            q_resp = await q_task
+            rev_json = (await rev_task).json()
+            rec.check("12b 撤名前的查询按 0.2s 超时且无地址",
+                      q_resp.json().get("result") == "timeout"
+                      and q_resp.json().get("answers") == [],
+                      q_resp.json().get("result"))
+            rec.check("12b 通知仍未达，管理应答再次确认撤名",
+                      rev_json.get("webhook_delivered") is False
+                      and rev_json.get("epoch") == 2)
+            await asyncio.sleep(1.2)  # let the delayed old reply arrive
+            payload = await cache_json()
+            rec.check("12b 撤名前发出的查询未把旧地址写回缓存",
+                      cache_entry(payload, d_lost) is None,
+                      f"entry={cache_entry(payload, d_lost)} "
+                      f"fenced_drops={payload.get('stats', {}).get('fenced_drops')}")
+            r = await client.get(f"/v1/a/{d_lost}", params={"timeout": 2})
+            rec.check("12b 之后查询为 NXDOMAIN，旧地址不再返回",
+                      r.json().get("result") == "nxdomain"
+                      and r.json().get("answers") == [],
+                      json.dumps({k: r.json().get(k) for k in ("result", "reason")},
+                                 ensure_ascii=False))
+
             # ------------------------------------------------- 10. validation / UI
             print("\n[10] validation and demo page")
             r = await client.get("/v1/a/has%20space.local")

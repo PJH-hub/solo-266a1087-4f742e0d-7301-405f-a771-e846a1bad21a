@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import logging
 import os
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -35,6 +36,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from .admin_client import AuthAdminClient
+from .locks import DomainLocks
 from .resolver import Resolver
 from .schemas import DelayRequest, DomainUpsertRequest, QueryRequest
 from .validation import normalize_domain, validate_ip_list
@@ -67,8 +69,10 @@ def create_app() -> FastAPI:
                             stale_window_seconds=stale_window)
         await resolver.start()
         admin = AuthAdminClient(auth_admin_url)
+        locks = DomainLocks()
         app.state.resolver = resolver
         app.state.admin = admin
+        app.state.locks = locks
         logger.info("print-proxy ready: DNS=%s:%s admin=%s stale_window=%ss",
                     dns_host, dns_port, auth_admin_url, stale_window)
         try:
@@ -163,7 +167,10 @@ def create_app() -> FastAPI:
         tags=["admin"],
         summary="协同撤名：通知权威端撤销，并立即建立纪元围栏+清缓存",
     )
-    async def coordinated_revoke(domain: str) -> dict[str, Any]:
+    async def coordinated_revoke(
+        domain: str,
+        notify: bool = Query(default=True, include_in_schema=False),
+    ) -> dict[str, Any]:
         try:
             name = normalize_domain(domain)
         except ValueError as exc:
@@ -171,30 +178,53 @@ def create_app() -> FastAPI:
 
         admin: AuthAdminClient = app.state.admin
         resolver: Resolver = app.state.resolver
-        try:
-            auth_result = await admin.revoke_domain(name)
-        except Exception as exc:  # authoritative unreachable -> revocation not confirmed
-            logger.error("coordinated revoke %s failed at authoritative: %s", name, exc)
-            raise HTTPException(
-                status_code=502,
-                detail=f"权威端撤名失败，撤名未确认：{exc}",
-            ) from exc
+        locks: DomainLocks = app.state.locks
 
-        # The authoritative server may have called back /internal/revoked already
-        # (webhook).  If it did, the epoch was bumped exactly once there; otherwise
-        # bump locally so the fence is always established.
-        epoch = resolver.epochs.epoch(name)
+        # Serialize same-name admin operations (a concurrent re-list waits briefly
+        # for this revocation to finish).  Other domains are not affected.
+        async with locks.guard(name):
+            # Capture the listing generation the revocation targets *before* the
+            # authoritative call.  Addresses fetched after a later re-listing
+            # carry a higher generation and must survive this revocation's eviction.
+            target_gen = resolver.epochs.listing_gen(name)
+            revocation_id = uuid.uuid4().hex
+            prior_entry = resolver.cache.get_any(name)
+            try:
+                auth_result = await admin.revoke_domain(
+                    name, revocation_id=revocation_id,
+                    target_listing_gen=target_gen, notify=notify,
+                )
+            except Exception as exc:  # authoritative unreachable -> unconfirmed
+                logger.error("coordinated revoke %s failed at authoritative: %s", name, exc)
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"权威端撤名失败，撤名未确认：{exc}",
+                ) from exc
+
+            # Apply the revocation locally *exactly once*.  The authoritative server
+            # normally delivered the webhook already (same revocation_id), in which
+            # case this is a no-op and the cache is not purged a second time.  If
+            # the webhook was lost, this is where the fence + eviction happen.
+            application = resolver.revoke_domain(
+                name,
+                revocation_id=revocation_id,
+                target_listing_gen=target_gen,
+                prior_entry=prior_entry,
+                protect_changed_addresses=True,
+            )
+
         webhook = auth_result.get("webhook") if isinstance(auth_result, dict) else None
         webhook_ok = bool(isinstance(webhook, dict) and webhook.get("delivered"))
-        if not webhook_ok or epoch == 0:
-            epoch = resolver.revoke_domain(name)
-        else:
-            resolver.cache.evict(name)
         return {
             "ok": True,
             "domain": name,
             "revoked": True,
-            "epoch": epoch,
+            "epoch": application.epoch,
+            "revocation_id": revocation_id,
+            "target_listing_gen": target_gen,
+            "applied_here": application.applied,
+            "cache_evicted": application.cache_evicted,
+            "webhook_delivered": webhook_ok,
             "fence": "all pre-revocation in-flight answers for this name are dropped",
             "auth": auth_result,
         }
@@ -205,15 +235,36 @@ def create_app() -> FastAPI:
         include_in_schema=False,
         summary="权威端撤名 webhook：本地建立围栏并清缓存",
     )
-    async def internal_revoked(domain: str, request: Request) -> dict[str, Any]:
+    async def internal_revoked(
+        domain: str, request: Request,
+        revocation_id: str | None = Query(default=None),
+        target_listing_gen: int | None = Query(default=None),
+    ) -> dict[str, Any]:
         try:
             name = normalize_domain(domain)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        epoch = app.state.resolver.revoke_domain(name)
-        logger.warning("internal revocation webhook for %s -> epoch %s (from %s)",
-                       name, epoch, request.client.host if request.client else "?")
-        return {"ok": True, "domain": name, "epoch": epoch, "source": "auth-webhook"}
+        application = app.state.resolver.revoke_domain(
+            name,
+            revocation_id=revocation_id,
+            target_listing_gen=target_listing_gen,
+        )
+        logger.warning(
+            "internal revocation webhook for %s id=%s target_gen=%s -> epoch %s "
+            "(applied=%s evicted=%s, from %s)",
+            name, revocation_id, target_listing_gen, application.epoch,
+            application.applied, application.cache_evicted,
+            request.client.host if request.client else "?",
+        )
+        return {
+            "ok": True,
+            "domain": name,
+            "epoch": application.epoch,
+            "revocation_id": revocation_id,
+            "applied": application.applied,
+            "cache_evicted": application.cache_evicted,
+            "source": "auth-webhook",
+        }
 
     # ------------------------------------------------- authoritative passthrough
     @app.get("/admin/auth/state", tags=["admin"], summary="查看权威端区状态与统计")
@@ -233,12 +284,19 @@ def create_app() -> FastAPI:
             addresses = validate_ip_list(body.addresses)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        try:
-            return await app.state.admin.upsert_domain(
-                name, addresses, body.ttl, body.delay
-            )
-        except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"权威端更新失败：{exc}") from exc
+        locks: DomainLocks = app.state.locks
+        resolver: Resolver = app.state.resolver
+        # A re-list waits briefly for an in-flight same-name revocation so the
+        # two operations are ordered; other names are unaffected.
+        async with locks.guard(name):
+            try:
+                result = await app.state.admin.upsert_domain(
+                    name, addresses, body.ttl, body.delay
+                )
+            except Exception as exc:
+                raise HTTPException(status_code=502, detail=f"权威端更新失败：{exc}") from exc
+            listing_gen = resolver.relisted(name)
+        return {**result, "listing_gen": listing_gen}
 
     @app.post("/admin/auth/domains/{domain}/revoke", tags=["admin"],
               summary="仅转发撤名到权威端（不经过协同围栏；通常请用 /admin/revoke）")

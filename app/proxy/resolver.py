@@ -33,7 +33,7 @@ from dnslib import CLASS, QTYPE, DNSRecord
 
 from .cache import DnsCache
 from .dns_client import DnsUdpClient, PendingQuery
-from .epochs import RevocationRegistry
+from .epochs import RevocationApplication, RevocationRegistry
 from .validation import normalize_domain
 
 logger = logging.getLogger("print-proxy.resolver")
@@ -113,13 +113,71 @@ class Resolver:
         await self._client.aclose()
 
     # ------------------------------------------------------------ revocation
-    def revoke_domain(self, domain: str) -> int:
-        """Confirm revocation locally: bump fence epoch and purge the cache."""
+    def revoke_domain(
+        self,
+        domain: str,
+        *,
+        revocation_id: str | None = None,
+        target_listing_gen: int | None = None,
+        prior_entry=None,
+        protect_changed_addresses: bool = False,
+    ) -> RevocationApplication:
+        """Confirm revocation locally: bump the fence epoch and purge the cache.
+
+        Idempotent per ``revocation_id``: delivering the same revocation twice
+        (e.g. webhook + late admin ack) bumps the epoch and evicts the cache
+        only once.  The eviction is bounded by ``target_listing_gen`` so cache
+        entries fetched after a later re-listing are preserved.
+
+        ``prior_entry`` is the cache entry observed just before the revocation
+        was requested.  When ``protect_changed_addresses`` is set and the cache
+        now holds *different* addresses, those belong to a re-listing that was
+        done directly against the authoritative end (bypassing the proxy's
+        listing-generation bookkeeping); they are kept.
+        """
         key = normalize_domain(domain)
-        epoch = self.epochs.revoke(key)
-        self.cache.evict(key)
-        logger.warning("revocation confirmed for %s -> epoch %s; cache purged", key, epoch)
-        return epoch
+        application = self.epochs.revoke(
+            key,
+            revocation_id=revocation_id,
+            target_listing_gen=target_listing_gen,
+        )
+        if application.applied:
+            current = self.cache.get_any(key)
+            if (
+                protect_changed_addresses
+                and prior_entry is not None
+                and current is not None
+                and current.addresses != prior_entry.addresses
+                and current.listing_gen >= application.target_listing_gen
+            ):
+                application.cache_evicted = False
+                logger.info(
+                    "revocation %s for %s: cache holds a different address set "
+                    "(re-listed); keeping it (epoch=%s)",
+                    revocation_id, key, application.epoch,
+                )
+            else:
+                # Evict only entries not refreshed after the revocation took effect.
+                application.cache_evicted = self.cache.evict_if_before(
+                    key, (application.target_listing_gen, application.epoch)
+                )
+                logger.warning(
+                    "revocation confirmed for %s (id=%s token=(%s,%s)) -> epoch %s; "
+                    "cache evicted=%s",
+                    key, revocation_id, application.target_listing_gen,
+                    application.epoch, application.epoch, application.cache_evicted,
+                )
+        else:
+            logger.info(
+                "duplicate revocation delivery for %s (id=%s); epoch already %s, "
+                "cache untouched",
+                key, revocation_id, application.epoch,
+            )
+        return application
+
+    def relisted(self, domain: str) -> int:
+        """Record that the name was re-listed at the authoritative end."""
+        return self.epochs.relisted(domain)
 
     def stats_snapshot(self) -> dict:
         return {
@@ -162,7 +220,10 @@ class Resolver:
 
         # 2) Cache miss / expired / forced refresh -> ask the authoritative end.
         epoch_at_send = self.epochs.epoch(name)
-        pending = self._client.submit(name, epoch_at_send)
+        listing_gen_at_send = self.epochs.listing_gen(name)
+        pending = self._client.submit(
+            name, epoch_at_send, listing_gen=listing_gen_at_send
+        )
 
         try:
             # shield: a timeout cancels only this wait, not the pending future,
@@ -227,10 +288,24 @@ class Resolver:
 
         rcode = int(message.header.rcode)
 
-        if rcode == 3:  # NXDOMAIN -> purge cached addresses immediately
-            self.cache.evict(qname)
+        if rcode == 3:  # NXDOMAIN -> purge cached addresses of this listing
+            # A reply from a query sent under a listing that was since revoked is
+            # a stale NXDOMAIN; it must not evict a newer, re-listed entry.
+            evicted = False
+            if not self.epochs.is_revoked_listing(
+                qname, pending.epoch, pending.listing_gen
+            ):
+                entry = self.cache.get_any(qname)
+                evicted = (
+                    entry is not None
+                    and entry.listing_gen <= pending.listing_gen
+                    and self.cache.evict(qname)
+                )
             self.stats["nxdomains"] += 1
-            logger.info("NXDOMAIN for %s (txid=%#06x); cache purged", qname, pending.txid)
+            logger.info(
+                "NXDOMAIN for %s (txid=%#06x, listing_gen=%s); cache purged=%s",
+                qname, pending.txid, pending.listing_gen, evicted,
+            )
             if not pending.future.done():
                 pending.future.set_result(DnsIngestResult(kind="nxdomain"))
             return
@@ -248,15 +323,19 @@ class Resolver:
                 pending.future.set_result(DnsIngestResult(kind="empty"))
             return
 
-        # Revocation fence: a reply to a query sent under an older epoch is an
-        # old address from before revocation confirmation -> discard entirely.
+        # Revocation fence: a reply to a query sent under a listing that has
+        # since been revoked is a pre-revocation old answer -> discard entirely.
+        # The check is (epoch, listing_gen) aware rather than a plain epoch
+        # comparison, so a delayed confirmation for an *older* listing cannot
+        # fence an in-flight query for a newer re-listed address.
         current_epoch = self.epochs.epoch(qname)
-        if pending.epoch != current_epoch:
+        if self.epochs.is_revoked_listing(qname, pending.epoch, pending.listing_gen):
             self.stats["fenced_drops"] += 1
             logger.warning(
-                "FENCE drop late old answer for %s txid=%#06x: query epoch=%s != "
-                "current epoch=%s (revoked before reply arrived)",
-                qname, pending.txid, pending.epoch, current_epoch,
+                "FENCE drop late old answer for %s txid=%#06x: query epoch=%s "
+                "listing_gen=%s was revoked (current epoch=%s)",
+                qname, pending.txid, pending.epoch, pending.listing_gen,
+                current_epoch,
             )
             if not pending.future.done():
                 pending.future.set_result(DnsIngestResult(kind="fenced"))
@@ -264,7 +343,10 @@ class Resolver:
 
         # Current-generation valid answer: refresh cache even if the caller
         # already timed out (the pending future is still alive via shield).
-        self.cache.put(qname, addresses, ttl)
+        since = (pending.listing_gen, self.epochs.epoch(qname))
+        self.cache.put(
+            qname, addresses, ttl, listing_gen=pending.listing_gen, since_minor=since
+        )
         if pending.timed_out:
             self.stats["late_cache_refreshes"] += 1
             logger.info(

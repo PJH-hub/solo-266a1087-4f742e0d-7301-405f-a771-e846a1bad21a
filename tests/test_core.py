@@ -64,7 +64,7 @@ class FakeClient:
     def __init__(self) -> None:
         self.submitted: list[PendingQuery] = []
 
-    def submit(self, domain: str, epoch: int) -> PendingQuery:
+    def submit(self, domain: str, epoch: int, listing_gen: int = 0) -> PendingQuery:
         loop = asyncio.get_running_loop()
         pending = PendingQuery(
             txid=random.randint(1, 0xFFFF),
@@ -72,6 +72,7 @@ class FakeClient:
             epoch=epoch,
             future=loop.create_future(),
             sent_at=time.monotonic(),
+            listing_gen=listing_gen,
         )
         self.submitted.append(pending)
         return pending
@@ -91,7 +92,7 @@ async def test_fenced_answer_while_caller_waiting_returns_revoked(resolver: Reso
     pending = resolver._client.submitted[0]  # type: ignore[attr-defined]
     assert pending.epoch == 0
 
-    epoch = resolver.revoke_domain("revoke-now.local")
+    epoch = resolver.revoke_domain("revoke-now.local").epoch
     assert epoch == 1
 
     resolver._ingest(
@@ -175,3 +176,139 @@ async def test_stale_fallback_only_after_timeout(resolver: Resolver):
     assert outcome.source == "stale_fallback"
     assert outcome.answers == ["10.0.0.11"]
     assert 0 < outcome.stale_age_seconds <= 30
+
+
+# --------------------------------------------------- idempotent revocation / re-list
+async def test_nxdomain_from_old_listing_keeps_new_entry(resolver: Resolver):
+    # New entry produced by listing gen 1 / epoch 0.
+    resolver.cache.put("nx-new.local", ["10.5.0.1"], ttl=60,
+                       listing_gen=1, since_minor=(1, 0))
+    # A reply to an older (gen 0) query is NXDOMAIN: must not evict the new entry.
+    pending = resolver._client.submit("nx-new.local", 0, listing_gen=0)  # type: ignore[attr-defined]
+    resolver._ingest(pending, make_nx_response(pending.txid, "nx-new.local"))
+    assert resolver.cache.get_any("nx-new.local").addresses == ("10.5.0.1",)
+
+
+async def test_nxdomain_same_generation_evicts(resolver: Resolver):
+    resolver.cache.put("nx-same.local", ["10.5.0.2"], ttl=60,
+                       listing_gen=0, since_minor=(0, 0))
+    pending = resolver._client.submit("nx-same.local", 0, listing_gen=0)  # type: ignore[attr-defined]
+    resolver._ingest(pending, make_nx_response(pending.txid, "nx-same.local"))
+    assert resolver.cache.get_any("nx-same.local") is None
+
+
+async def test_revocation_evicts_entry_from_earlier_epoch_only(resolver: Resolver):
+    # First revocation (epoch 1), then re-list (gen 1) and cache at epoch 1.
+    resolver.revoke_domain("inplace.local", revocation_id="r-i1", target_listing_gen=0)
+    resolver.relisted("inplace.local")
+    resolver.cache.put("inplace.local", ["10.6.0.1"], ttl=60,
+                       listing_gen=1, since_minor=(1, 1))
+    # A second revocation (target gen 1, new epoch 2) has token (1, 2), strictly
+    # greater than the entry -> it must be evicted.
+    app = resolver.revoke_domain("inplace.local", revocation_id="r-i2",
+                                 target_listing_gen=1)
+    assert app.epoch == 2 and app.cache_evicted is True
+    assert resolver.cache.get_any("inplace.local") is None
+
+
+async def test_delayed_ack_after_inplace_relist_keeps_new_entry(resolver: Resolver):
+    # Old address cached at (gen 0, epoch 0), then revoked -> epoch 1, evicted.
+    resolver.cache.put("inplace2.local", ["10.6.0.2"], ttl=60,
+                       listing_gen=0, since_minor=(0, 0))
+    first = resolver.revoke_domain("inplace2.local", revocation_id="r-j1",
+                                   target_listing_gen=0)
+    assert first.epoch == 1
+    # Re-list in place (same generation is impossible via proxy, but a direct
+    # authoritative re-list bumps nothing): simulate a fresh entry stamped with
+    # the *current* epoch 1, listing gen 0 (authoritative was re-listed directly).
+    resolver.cache.put("inplace2.local", ["10.6.0.9"], ttl=60,
+                       listing_gen=0, since_minor=(0, 1))
+    # Late confirmation for the FIRST revocation (token (0, 1)) must not evict
+    # the entry that is at token (0, 1): strict-before rule preserves it.
+    late = resolver.revoke_domain("inplace2.local", revocation_id="r-j1",
+                                  target_listing_gen=0)
+    assert late.applied is False
+    entry = resolver.cache.get_any("inplace2.local")
+    assert entry is not None and entry.addresses == ("10.6.0.9",)
+
+
+async def test_same_revocation_id_applied_only_once(resolver: Resolver):
+    # First delivery (webhook path): fence + evict.
+    first = resolver.revoke_domain("idem.local", revocation_id="rev-1", target_listing_gen=0)
+    assert first.applied is True and first.epoch == 1
+    # A fresh listing appears and is cached (happens after the webhook).
+    gen = resolver.relisted("idem.local")
+    resolver.cache.put("idem.local", ["10.1.0.9"], ttl=60, listing_gen=gen)
+    # Late admin ack for the *same* revocation: must not bump again nor evict.
+    second = resolver.revoke_domain("idem.local", revocation_id="rev-1", target_listing_gen=0)
+    assert second.applied is False
+    assert second.epoch == 1
+    assert resolver.cache.get_any("idem.local") is not None
+    assert resolver.cache.get_any("idem.local").addresses == ("10.1.0.9",)
+
+
+async def test_late_ack_cannot_evict_relisted_address(resolver: Resolver):
+    # Cached old address belonging to listing gen 0.
+    resolver.cache.put("relist.local", ["10.0.0.1"], ttl=60, listing_gen=0)
+    # Revocation targets gen 0: evicts the old address, bumps epoch to 1.
+    app = resolver.revoke_domain("relist.local", revocation_id="r-1", target_listing_gen=0)
+    assert app.cache_evicted is True
+    # Re-list (gen 1), query succeeds -> fresh address cached under gen 1.
+    gen = resolver.relisted("relist.local")
+    assert gen == 1
+    resolver.cache.put("relist.local", ["10.2.0.5"], ttl=60, listing_gen=gen)
+    # Delayed ack for the *original* revocation: generation-bounded eviction
+    # must leave the new address alone.
+    late = resolver.revoke_domain("relist.local", revocation_id="r-1", target_listing_gen=0)
+    assert late.applied is False
+    assert resolver.cache.get_any("relist.local").addresses == ("10.2.0.5",)
+
+
+async def test_late_ack_after_webhook_lost_clears_original_address(resolver: Resolver):
+    # Notification lost: cache still holds the pre-revocation address.
+    resolver.cache.put("lost.local", ["10.0.0.7"], ttl=60, listing_gen=0)
+    app = resolver.revoke_domain("lost.local", revocation_id="r-2", target_listing_gen=0)
+    assert app.applied is True and app.epoch == 1
+    assert resolver.cache.get_any("lost.local") is None
+    assert app.cache_evicted is True
+
+
+async def test_query_sent_before_revoke_does_not_write_back_old_address(resolver: Resolver):
+    task = asyncio.create_task(resolver.query("writeback.local", timeout=0.05))
+    outcome = await task
+    assert outcome.result == "timeout"
+    pending = resolver._client.submitted[0]  # type: ignore[attr-defined]
+    resolver.revoke_domain("writeback.local", revocation_id="r-3", target_listing_gen=0)
+    resolver._ingest(
+        pending, make_a_response(pending.txid, "writeback.local", ["10.0.0.3"])
+    )
+    assert resolver.cache.get_any("writeback.local") is None
+    assert resolver.stats["fenced_drops"] >= 1
+
+
+async def test_relisted_query_survives_delayed_ack(resolver: Resolver):
+    # Query goes out under listing gen 1 / epoch 1 after re-listing.
+    resolver.cache.put("survive.local", ["10.0.0.1"], ttl=60, listing_gen=0)
+    first = resolver.revoke_domain("survive.local", revocation_id="r-4", target_listing_gen=0)
+    assert first.epoch == 1
+    resolver.relisted("survive.local")  # gen 1
+    task = asyncio.create_task(resolver.query("survive.local", timeout=2.0))
+    await asyncio.sleep(0)
+    pending = resolver._client.submitted[0]  # type: ignore[attr-defined]
+    assert pending.listing_gen == 1
+    # Duplicate late ack for the old revocation arrives while the query is waiting.
+    resolver.revoke_domain("survive.local", revocation_id="r-4", target_listing_gen=0)
+    resolver._ingest(
+        pending, make_a_response(pending.txid, "survive.local", ["10.3.0.8"], ttl=60)
+    )
+    outcome = await task
+    assert outcome.result == "ok" and outcome.answers == ["10.3.0.8"]
+    assert resolver.cache.get_any("survive.local").addresses == ("10.3.0.8",)
+
+
+async def test_second_revocation_after_relist_still_applies(resolver: Resolver):
+    resolver.relisted("again.local")  # gen 1
+    resolver.cache.put("again.local", ["10.4.0.2"], ttl=60, listing_gen=1)
+    app = resolver.revoke_domain("again.local", revocation_id="r-5", target_listing_gen=1)
+    assert app.applied is True and app.epoch == 1
+    assert resolver.cache.get_any("again.local") is None

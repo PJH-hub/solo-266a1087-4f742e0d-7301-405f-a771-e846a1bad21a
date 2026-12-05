@@ -1,6 +1,6 @@
 # 园区打印代理 · DNS A 记录查询服务（FastAPI + dnslib）
 
-面向园区打印代理场景的 A 记录查询系统：一个 **FastAPI 查询接口** + 一个可**延迟应答、可撤销域名**的本地 **dnslib UDP 权威端**。实现 TTL 缓存、按调用独立计时的最长等候时间、超时后 30 秒内过期地址回退、超时后晚到有效回包仍刷新缓存、NXDOMAIN 清缓存，以及**撤名纪元围栏**（撤名确认前发出、晚到的旧地址既不返回也不入缓存）。
+面向园区打印代理场景的 A 记录查询系统：一个 **FastAPI 查询接口** + 一个可**延迟应答、可撤销域名**的本地 **dnslib UDP 权威端**。实现 TTL 缓存、按调用独立计时的最长等候时间、超时后 30 秒内过期地址回退、超时后晚到有效回包仍刷新缓存、NXDOMAIN 清缓存，以及**撤名纪元围栏**（撤名确认前发出、晚到的旧地址既不返回也不入缓存）。撤名按 `revocation_id` **幂等**（同一次撤名只生效一次，权威回执丢失时管理应答仍会清原地址），并按 **listing 代** 限定清除范围，因此**重上架后迟到的确认不会清掉仍在 TTL 内的新地址**，**再次撤名照常生效**；同名管理操作短暂串行，其他域名不受影响。
 
 ---
 
@@ -17,10 +17,15 @@
 | 并发调用各自计时 | 每次 HTTP 请求独立 `wait_for`、独立 txid/`PendingQuery`；共享一个 UDP socket 读循环 | ✅ 实测 0.356/0.707/1.007s 三个并发调用 |
 | 调用超时后，有效回包仍可刷新缓存 | `wait_for(shield(pending.future))`：超时只放弃等待，reader 仍收包并执行 `_ingest()` 写缓存；`pending.timed_out` 标记计入 `late_cache_refreshes` | ✅ 实测（刷新后 age≈0.03s，随后 cache 命中） |
 | 收到 NXDOMAIN 清掉该域名缓存地址 | `_ingest()` 遇 rcode=3 即 `cache.evict()` | ✅ 实测 |
-| 撤名确认前发出的查询，晚收到旧地址不能再返回或缓存 | 每域单调**撤名纪元 epoch**：发查询时记录 epoch；撤名（协同接口或权威 webhook）递增纪元并清缓存；回包入站时 epoch 不一致即 `fenced_drops`，不写缓存；若调用仍在等待则返回 `result="revoked"` | ✅ 两条路径均实测（超时后晚到丢弃 + 等待中收到 revoked） |
+| 撤名确认前发出的查询，晚收到旧地址不能再返回或缓存 | 每域 `(epoch, listing_gen)` 围栏：发查询时记录两者；撤名递增纪元并只清该 listing 及更旧的缓存；被撤 listing 的回包入站即 `fenced_drops`，不写缓存；若调用仍在等待则返回 `result="revoked"` | ✅ 两条路径均实测（超时后晚到丢弃 + 等待中收到 revoked） |
+| **同一次撤名只生效一次**（webhook 已处理、权威端却没收到回执） | 撤名请求携带 `revocation_id`；权威端在 webhook 与管理应答中回显；代理按 id 幂等，重复投递不再递增纪元/清缓存 | ✅ 实测（11a/11c：`applied=false, cache_evicted=false`） |
+| **通知丢失时管理应答仍清原地址** | 无 webhook 时协同接口本地补做围栏+按 listing 代清缓存；撤名前发出的查询因围栏不回写旧地址 | ✅ 实测（12a/12b，`notify=false` 模拟丢回执） |
+| **重上架后迟到的确认不清新地址** | 缓存条目带 `listing_gen` 与 `(listing_gen, epoch)` 令牌；撤名只清令牌严格更旧的条目；迟到确认按 `revocation_id` 判重 | ✅ 实测（11b/11c，新地址 10.70.0.51 保留；同代重上架亦有单测） |
+| **再次撤名照常生效** | 每次协同撤名生成新的 `revocation_id`，纪元单调递增 | ✅ 实测（11e，epoch 1→2，复查 NXDOMAIN） |
+| **同名管理操作可短暂等候，其他域名不受阻** | `app/proxy/locks.py` 按域名的 `asyncio.Lock`，等待上限 1s；撤销/重上架同名串行，其他域名的查询与变更无锁 | ✅ 实测（同名重上架等待 ≈1s，`b.local` 查询 2ms、无锁） |
 | 返回地址或失败原因，并标明权威应答/缓存命中/超时回退 | 统一响应 `result` + `source`（`authoritative`/`cache`/`stale_fallback`/`null`）+ `reason`（`nxdomain`/`dns_timeout`/`domain_revoked`/…）+ 中文 `message` | ✅ |
 | Docker Compose 可启动的服务 + API 演示 | `Dockerfile`（单镜像两角色）、`docker-compose.yml`（auth-dns + print-proxy，健康检查、UDP 5353 映射 15353）、`app/proxy/static/demo.html` 交互演示页、`scripts/demo.sh`、`scripts/selftest.py` | ✅ 文件齐备；Compose 未在本沙箱实际执行（无 docker 守护进程，见 §8） |
-| 交付前核对、自测两种关键情形、写清结果 | `tests/`（13 项）、`scripts/selftest.py`（50 项，连跑两次全过）、本文件 §7 | ✅ |
+| 交付前核对、自测两种关键情形、写清结果 | `tests/`（21 项）、`scripts/selftest.py`（74 项，连跑两次全过）、本文件 §7 | ✅ |
 
 ---
 
@@ -70,7 +75,30 @@ t≈2.2s  9a：旧回包到达 reader → epoch 不符 → fenced_drops++，不�
 之后    新查询 → 权威 NXDOMAIN（延迟清零后立即），缓存始终无旧地址
 ```
 
-权威端的延迟回包在**收包时刻快照**，因此撤名不会取消已调度的旧回包——这正是“撤名时仍有回包在途”的真实模拟；围栏责任在代理侧的纪元比对。撤名有两条等价入口：代理协同接口（推荐，Demo/自测使用）与直接调权威管理面（权威会 webhook 通知代理建立同样的围栏；webhook 失败不影响权威撤名，代理协同接口在 webhook 未送达时会本地补建纪元）。
+权威端的延迟回包在**收包时刻快照**，因此撤名不会取消已调度的旧回包——这正是“撤名时仍有回包在途”的真实模拟；围栏责任在代理侧的 `(epoch, listing_gen)` 比对。撤名有两条等价入口：代理协同接口（推荐，Demo/自测使用）与直接调权威管理面（权威会 webhook 通知代理建立同样的围栏）。
+
+**同一次撤名只生效一次 + 重上架竞态时序**（自测场景 11/12）
+
+```
+t=0    打印机在 10.70.0.41，缓存已写入 （listing_gen=1, epoch=0）
+t≈0.1  POST /admin/revoke/<d>（协同）
+         代理生成 revocation_id=R，记录 target_listing_gen=1
+         代理 → 权威 POST .../revoke?revocation_id=R （权威立 NXDOMAIN 墓碑）
+         权威 → 代理 POST /internal/revoked/<d>?revocation_id=R
+         代理就 R 应用一次：epoch 0→1，按 listing_gen<=1 清缓存（旧地址消失）
+         管理应答返回；代理再就 R 应用一次 → 发现 R 已应用 → 不清第二次
+t≈0.2  打印机换地址重新上架：PUT /admin/auth/domains/<d> → listing_gen 1→2
+         查询 → 权威给新地址 10.70.0.51 → 缓存条目带 listing_gen=2，TTL=60
+t≈0.3  R 的“迟到确认”再次到达（webhook 重放 / 网络重传）
+         代理按 R 判重：applied=false，不清缓存
+         ⇒ 仍在 TTL 内的新地址保留
+t≈0.4  再次撤名：新的 R2，target_listing_gen=2 → epoch 1→2，清掉 listing_gen<=2 的条目
+         ⇒ 照常生效，查询 NXDOMAIN
+```
+
+若 webhook 确实丢失（场景 12：`notify=false` 模拟），协同接口在收到管理应答后就 R 补齐围栏与按代清除，原地址被清掉；撤名前发出、撤名后迟到的旧回包因 listing 被撤而被围栏丢弃，不会把旧地址写回。同名管理操作在 `app/proxy/locks.py` 的按域锁下短暂排队（上限约 1s），其他域名的查询/变更完全不受影响。
+
+> 为什么“按 id 幂等”而不是“webhook 回执时清一次、管理应答再清一次”：两次清除的时间点不同，第二次会落在重上架之后，把新地址误删。把同一次撤名收敛为一次应用，并让清除按 `listing_gen` 有界，才同时满足“通知丢了也要清”“重上架后迟到确认不清”。
 
 ---
 
@@ -93,16 +121,18 @@ t≈2.2s  9a：旧回包到达 reader → epoch 不符 → fenced_drops++，不�
 │       ├── resolver.py            # 缓存策略/独立超时/陈旧回退/围栏/统计
 │       ├── dns_client.py          # asyncio UDP 客户端：单读循环 + txid 分发 + shield 友好
 │       ├── cache.py               # TTL 缓存 + 30s 陈旧窗口 + 快照
-│       ├── epochs.py              # 撤名纪元注册表
+│       ├── epochs.py              # 撤名纪元 + listing_gen + 幂等撤名 id
+│       ├── locks.py               # 按域 asyncio 锁（同名管理操作短暂串行）
 │       ├── admin_client.py        # 权威管理面 httpx 客户端
 │       ├── schemas.py             # 请求模型与校验边界
 │       ├── validation.py          # 域名/IP 校验
-│       └── static/demo.html       # 交互式 API 演示页（查询/一键场景/缓存与区状态/控制）
+│       └── static/demo.html       # 交互式 API 演示页（含撤名/重上架竞态场景）
 ├── scripts/
-│   ├── selftest.py                # 端到端自测：拉起真实子进程，50 项断言，输出 JSON 报告
+│   ├── selftest.py                # 端到端自测：拉起真实子进程，74 项断言，输出 JSON 报告
 │   └── demo.sh                    # curl 演示（curl|docker|selftest 三种模式）
 ├── tests/
-│   ├── test_core.py               # 缓存边界 + 围栏/迟到刷新/NXDOMAIN 单测（FakeClient）
+│   ├── test_core.py               # 缓存边界 + 围栏/幂等撤名/重上架单测（FakeClient）
+│   ├── test_race_api.py           # 同名管理操作串行/他域不受阻（ASGI 直调）
 │   └── test_api.py                # TestClient：健康检查/演示页/422/缓存结构
 └── reports/selftest-report.json   # 最近一次 selftest 机器可读报告（生成产物，gitignore）
 ```
@@ -230,13 +260,13 @@ pytest -q
 | 方法/路径 | 作用 |
 |---|---|
 | `GET /healthz` | 代理健康、陈旧窗口、上游地址 |
-| `GET /admin/cache` | 缓存条目（年龄/剩余 TTL/陈旧年龄）、撤名 epoch 表、全部计数、在途 DNS 数 |
+| `GET /admin/cache` | 缓存条目（地址/listing_gen/令牌/年龄/剩余 TTL/陈旧年龄）、每域 epoch 与 listing_gen、全部计数、在途 DNS 数 |
 | `DELETE /admin/cache/{domain}` | 手动清一条缓存 |
-| `POST /admin/revoke/{domain}` | **推荐撤名入口**：协同权威撤名 + 代理纪元递增 + 清缓存；返回 epoch 与权威/webhook 结果 |
-| `POST /internal/revoked/{domain}` | 权威端撤名 webhook（内部）：建围栏 + 清缓存 |
+| `POST /admin/revoke/{domain}` | **推荐撤名入口**：协同权威撤名 + 幂等纪元/清缓存；返回 `epoch`、`revocation_id`、`target_listing_gen`、`applied_here`、`cache_evicted`、`webhook_delivered`。`?notify=false`（演示/维护用）模拟权威通知丢失，由管理应答本地补做围栏 |
+| `POST /internal/revoked/{domain}` | 权威端撤名 webhook（内部）：按 `revocation_id` 幂等建围栏 + 按 `target_listing_gen` 清缓存 |
 | `GET /admin/auth/state` | 透传权威区状态与计数（收包/实发/延迟在途/NXDOMAIN 等） |
-| `PUT|POST /admin/auth/domains/{domain}` | 写入/更新 A 记录 `{addresses, ttl, delay?}`（delay 为该域应答延迟秒） |
-| `POST /admin/auth/domains/{domain}/revoke` | 纯透传权威撤名（权威会尝试 webhook） |
+| `PUT|POST /admin/auth/domains/{domain}` | 写入/更新 A 记录 `{addresses, ttl, delay?}`（delay 为该域应答延迟秒）；成功后推进 `listing_gen` 并在响应中回显 |
+| `POST /admin/auth/domains/{domain}/revoke` | 纯透传权威撤名（权威会尝试 webhook；`?notify=false` 抑制通知，`revocation_id`/`target_listing_gen` 透传） |
 | `POST /admin/auth/delay` | `{domain?, seconds}` 设置全局或单域延迟 |
 | `POST /admin/auth/reset` | 重置权威区与计数 |
 
@@ -258,10 +288,12 @@ pytest -q
 ## 6. 自测与演示怎么跑
 
 - **`python scripts/selftest.py`**：自包含端到端测试。自动用空闲端口启动 `app.auth_dns.server` 与
-  `uvicorn app.proxy.main:app` 两个**真实交付进程**，用真实 UDP/HTTP 跑完 10 组共 50 项断言，
-  控制台彩色 PASS/FAIL，写 `reports/selftest-report.json`，全部通过退出码 0。
-- **`pytest -q`**：13 项快速测试（缓存 30s 边界、围栏两种时序、迟到刷新、NXDOMAIN 驱逐、
-  新鲜缓存短路、TestClient API 校验/演示页）。
+  `uvicorn app.proxy.main:app` 两个**真实交付进程**，用真实 UDP/HTTP 跑完 12 组共 74 项断言
+  （新增 11 组撤名/重上架交错竞态、12 组通知丢失），控制台彩色 PASS/FAIL，写
+  `reports/selftest-report.json`，全部通过退出码 0。
+- **`pytest -q`**：21 项快速测试（缓存 30s 边界、围栏两种时序、迟到刷新、NXDOMAIN 驱逐、
+  新鲜缓存短路、按 `revocation_id` 幂等撤名、重上架存活、同名管理操作串行/他域不受阻、
+  TestClient API 校验/演示页）。
 - **`./scripts/demo.sh docker`**：Compose 起栈后执行 curl 编排；**`./scripts/demo.sh curl`**
   对已运行栈演示；浏览器打开 `/demo` 可点按“一键场景”，页面内有实时日志、来源徽标、
   缓存/区状态表和控制表单。
@@ -279,8 +311,8 @@ httpx 0.29.0、pytest 9.2.0。沙箱内**无 docker/podman 二进制与守护进
 
 ```
 $ pytest -q
-.............                                                            [100%]
-13 passed, 2 warnings in 0.75s
+.....................                                                    [100%]
+21 passed, 2 warnings in 2.84s
 ```
 
 （warning 仅为 pytest-asyncio 循环作用域与 Starlette 对 httpx TestClient 的弃用提示，不影响结果。）
@@ -289,9 +321,7 @@ $ pytest -q
 
 ```
 $ python scripts/selftest.py
-== SUMMARY: 50 passed, 0 failed (50 checks)
-$ python scripts/selftest.py
-== SUMMARY: 50 passed, 0 failed (50 checks)
+== SUMMARY: 74 passed, 0 failed (74 checks)
 ```
 
 第一次运行关键实测数据（节选，完整见 `reports/selftest-report.json` 与运行日志）：
@@ -315,8 +345,17 @@ $ python scripts/selftest.py
   `fenced_drops=1`；延迟清零后新查询 NXDOMAIN，旧地址 `10.50.0.31` 全程未返回/未缓存。
 - **撤名在途 9b（调用仍在等待）**：延迟 1.2s 的旧回包到达时调用未超时，返回
   `result=revoked/reason=domain_revoked`、answers 空，墙钟 1.205s；`fenced_while_waiting=1`，缓存无条目。
-- 校验/UI：空格域名与越界 timeout 均 422；`/healthz` 200；`/demo` 200（23,424 字节，含中文标题）；
-  演示页内联 JS 通过 `node --check`，12 个 onclick 处理函数全部有定义；`/docs` 200，`/openapi.json` 含全部 11 个路径。
+- **撤名/重上架交错 11（本次修复核心）**：
+  - 11a 协同撤名：webhook `delivered=true`，管理应答 `applied_here=false, cache_evicted=false`——同一次撤名只生效一次，旧地址由 webhook 恰好清一次。
+  - 11b 换地址重上架：`listing_gen 1→2`，查询 `10.70.0.51` 入缓存（`ttl_remaining=59.998`）。
+  - 11c 重放原撤名的迟到确认：`applied=false, cache_evicted=false`；缓存仍有 `10.70.0.51`，随后查询 `source=cache`。**新地址未被清掉**。
+  - 11d `refresh=true` 仍能正常解析 `10.70.0.51`。
+  - 11e 再次撤名：新 `revocation_id`、`epoch 1→2`、缓存被清、查询 NXDOMAIN；全程对照域缓存一直在。
+- **通知丢失 12（`notify=false` 模拟权威回执未达）**：
+  - 12a 管理应答本地补做围栏：`webhook_delivered=false, applied_here=true, cache_evicted=true, epoch=1`，原地址被清。
+  - 12b 撤名前发出的 0.2s 超时查询，其 1.2s 后迟到的旧回包到达 reader → `fenced_drops=3` 累计、不写回缓存；之后查询 NXDOMAIN。
+- 校验/UI：空格域名与越界 timeout 均 422；`/healthz` 200；`/demo` 200（含中文标题与新增“撤名/重上架交错竞态”一键场景）；
+  演示页内联 JS 通过 `node --check`，13 个 onclick 处理函数全部有定义；`/docs` 200，`/openapi.json` 含全部路径。
 
 ### 7.3 `scripts/demo.sh curl` 对默认端口栈（8080/8081/5353）实测
 
@@ -335,6 +374,10 @@ step5 撤名确认      epoch=1, webhook delivered=true（auth-webhook epoch=1�
 step5 原 0.8s 调用  result=timeout, source=null, answers=[]
 step5 旧包到达后    fenced_drops=1，缓存无 revoke.inflight 条目
 step5 新查询        result=nxdomain, source=authoritative
+step6 协同撤名      epoch=1, applied_here=false, cache_evicted=false（webhook 恰清一次）
+step6 换址重上架    listing_gen=2，查询 10.80.0.2/10.80.0.3 入缓存
+step6 迟到确认重放  applied=false, cache_evicted=false；缓存仍有 10.80.0.2/10.80.0.3（TTL≈59.9s）
+step6 再次撤名      epoch=2，查询 result=nxdomain
 DEMO_EXIT=0
 ```
 
@@ -353,9 +396,14 @@ DEMO_EXIT=0
   Docker Compose 含健康检查、依赖顺序、UDP 端口映射、种子区挂载与重启策略。
 - 全部要求的缓存/超时/陈旧回退/晚到刷新/NXDOMAIN 驱逐/撤名纪元围栏语义，且围栏同时覆盖
   “调用已超时”和“调用仍在等待”两条路径；撤名支持代理协同入口与权威直撤 + webhook 两种触发。
+- **同一次撤名只生效一次**：`revocation_id` 幂等（webhook 与管理应答/迟到重放不重复清缓存）；
+  **重上架竞态**：缓存条目带 `listing_gen`，撤名清除有界，迟到确认不清重上架新地址；
+  **通知丢失**：管理应答本地补做围栏并按代清除，撤名前查询不回写旧地址；
+  **再次撤名**照常生效；同名管理操作按域锁短暂排队（≈1s 上限），其他域名不受影响。
 - 按调用独立超时与真实并发（asyncio 单 loop、txid 分发、shield 解耦等待与收包）。
 - 结构化响应（结果码 + 来源标签 + 原因 + 耗时/TTL/陈旧年龄/纪元）、OpenAPI/Swagger、
-  交互式中文演示页、curl 编排脚本、50 项端到端自测、13 项 pytest 与 JSON 报告。
+  交互式中文演示页（含“撤名/重上架交错竞态”一键场景）、curl 编排脚本、
+  74 项端到端自测、21 项 pytest 与 JSON 报告。
 - 输入校验（域名形态、IP、timeout/TTL/延迟范围）、CORS、日志、未捕获异常 JSON 化。
 
 ### 未完成 / 已知限制（如实说明）
@@ -376,6 +424,13 @@ DEMO_EXIT=0
    自测断言均留了宽容差。
 7. 未编写基于真实浏览器的自动化 UI 测试；演示页通过 JS 语法检查、处理函数绑定核对，
    其后端调用序列由 selftest/demo.sh 等价覆盖。
+8. 撤名幂等以 `revocation_id` 去重，每域仅保留最近 32 个 id（`APPLIED_ID_MEMORY`）；远超此窗口的
+   极端重复投递（>32 次不同撤名之后重放最老的 id）会退化为一次新撤名。演示与自测时序远小于该窗口。
+9. 按域锁等待上限 1s 为软约束：拿不到锁时操作照常进行（本地变更同步、撤名按 id 幂等），
+   不保证严格的先后顺序，只保证不会因同名发通知与在途管理调用而死锁。
+10. 重上架经代理透传时推进 `listing_gen`；若**绕过代理**直接改权威端（且地址与旧值不同），
+    代理在协同撤名时用“撤名前缓存地址 vs 当前缓存地址”兜底保留新地址，但该兜底不覆盖“同名同地址
+    重新上架”这一无法区分的极端情形（此时仍按撤名清除，符合“再次撤名照常生效”）。
 
 ---
 
@@ -386,6 +441,6 @@ DEMO_EXIT=0
 docker compose up -d --build && ./scripts/demo.sh curl
 # 无 Docker（本环境验证方式）：
 python -m pip install -r requirements.txt   # 建议先建 venv
-python scripts/selftest.py                  # 期望：50 passed, 0 failed
-pytest -q                                   # 期望：13 passed
+python scripts/selftest.py                  # 期望：74 passed, 0 failed
+pytest -q                                   # 期望：21 passed
 ```
